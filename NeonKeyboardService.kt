@@ -2,7 +2,9 @@ package com.example.neonkb
 
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
@@ -14,6 +16,7 @@ import android.view.MotionEvent
 import android.text.InputType
 import android.text.TextUtils
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
@@ -22,14 +25,12 @@ import android.widget.TextView
 class NeonKeyboardService : InputMethodService() {
 
     // ====== Настройки внешнего вида (меняй тут) ======
-    private val colorBg = Color.parseColor("#0B0B14")
-    private val colorKey = Color.parseColor("#1A1A2E")
-    private val colorKeyPressed = Color.parseColor("#2D2D52")
-    private val colorAccent = Color.parseColor("#00E5FF")   // неон-циан
-    private val colorAccent2 = Color.parseColor("#FF2BD6")  // неон-розовый
-    private val colorText = Color.parseColor("#F2F2FF")
+    private val colorAccent = Color.parseColor("#EBDDFF")   // светло-лавандовый (особые клавиши)
+    private val colorAccent2 = Color.parseColor("#F8D7FF")  // светло-розовый (RU/EN)
+    private val colorText = Color.parseColor("#FFFFFF")
     private val keyHeightDp = 48
     private val cornerDp = 10
+    private val keyGapDp = 1        // расстояние между клавишами (0 = вплотную, 3 = как было)
     // =================================================
 
     private val ru = listOf("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю")
@@ -76,8 +77,10 @@ class NeonKeyboardService : InputMethodService() {
     override fun onCreateInputView(): View {
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(colorBg)
-            setPadding(dp(4), dp(6), dp(4), dp(8))
+            background = rootBackground()
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(3), dp(4), dp(3), dp(6))
         }
         learned.clear()
         prefs.all.forEach { (k, v) -> if (v is Int) learned[k] = v }
@@ -125,25 +128,54 @@ class NeonKeyboardService : InputMethodService() {
 
     private fun row() = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
+        clipChildren = false
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(keyHeightDp)
-        ).apply { setMargins(0, dp(3), 0, dp(3)) }
+        ).apply { setMargins(0, dp(keyGapDp), 0, dp(keyGapDp)) }
     }
 
-    private fun bg(accent: Boolean, accent2: Boolean): StateListDrawable {
-        fun shape(fill: Int, stroke: Int) = GradientDrawable().apply {
-            cornerRadius = dp(cornerDp).toFloat()
-            setColor(fill)
-            setStroke(dp(1), stroke)
+    // Фиолетовый фон со светящимися пятнами, чтобы стекло было видно
+    private fun rootBackground(): Drawable {
+        val base = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.parseColor("#6D28D9"), Color.parseColor("#4C1D95"), Color.parseColor("#2E1065"))
+        )
+        fun glow(cx: Float, cy: Float, rgb: String) = GradientDrawable().apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            gradientRadius = dp(260).toFloat()
+            setGradientCenter(cx, cy)
+            colors = intArrayOf(Color.parseColor("#99$rgb"), Color.parseColor("#00$rgb"))
         }
-        val border = when {
-            accent2 -> colorAccent2
-            accent -> colorAccent
-            else -> Color.parseColor("#2A2A44")
+        return LayerDrawable(arrayOf(base, glow(0.12f, 0.2f, "C084FC"), glow(0.92f, 0.9f, "F0ABFC")))
+    }
+
+    // Клавиша в стиле liquid glass: полупрозрачная заливка, блик сверху, светлая рамка
+    private fun bg(accent: Boolean, accent2: Boolean): StateListDrawable {
+        val r = dp(cornerDp).toFloat()
+        fun glass(top: String, bottom: String, stroke: String): Drawable {
+            val base = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor(top), Color.parseColor(bottom))
+            ).apply {
+                cornerRadius = r
+                setStroke(dp(1), Color.parseColor(stroke))
+            }
+            val gloss = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#59FFFFFF"), Color.parseColor("#00FFFFFF"))
+            ).apply { cornerRadius = r - dp(2) }
+            return LayerDrawable(arrayOf(base, gloss)).apply {
+                setLayerInset(1, dp(2), dp(2), dp(2), dp(keyHeightDp) / 2)
+            }
+        }
+        val normal = when {
+            accent2 -> glass("#66F5D0FE", "#33E879F9", "#99FAE8FF")
+            accent -> glass("#66DDD6FE", "#33A78BFA", "#99EDE9FE")
+            else -> glass("#47FFFFFF", "#1AFFFFFF", "#66FFFFFF")
         }
         return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), shape(colorKeyPressed, colorAccent))
-            addState(intArrayOf(), shape(colorKey, border))
+            addState(intArrayOf(android.R.attr.state_pressed), glass("#8CFFFFFF", "#4DFFFFFF", "#E6FFFFFF"))
+            addState(intArrayOf(), normal)
         }
     }
 
@@ -158,7 +190,7 @@ class NeonKeyboardService : InputMethodService() {
             isClickable = true
             setOnTouchListener { v, e -> animatePress(v, e.action); false }
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight)
-                .apply { setMargins(dp(2), 0, dp(2), 0) }
+                .apply { setMargins(dp(keyGapDp), 0, dp(keyGapDp), 0) }
         }
 
     // ====== Предугадывание следующей буквы (как на iPhone) ======
@@ -283,19 +315,31 @@ class NeonKeyboardService : InputMethodService() {
     private val easeOut = PathInterpolator(0.2f, 0f, 0f, 1f)   // плавное замедление
     private val easeSoft = PathInterpolator(0.25f, 0.8f, 0.25f, 1f)
 
+    private val popScale = 1.15f   // насколько клавиша увеличивается при нажатии
+
     private fun animatePress(v: View, action: Int) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 v.animate().cancel()
-                v.animate().scaleX(0.9f).scaleY(0.9f).alpha(0.85f)
+                v.translationZ = dp(10).toFloat()
+                (v.parent as? View)?.translationZ = dp(10).toFloat()   // чтобы клавиша была поверх соседей
+                v.animate().scaleX(popScale).scaleY(popScale).alpha(1f)
                     .setDuration(110).setInterpolator(easeOut).start()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 v.animate().cancel()
                 v.animate().scaleX(1f).scaleY(1f).alpha(1f)
-                    .setDuration(320).setInterpolator(easeSoft).start()
+                    .setDuration(320).setInterpolator(easeSoft)
+                    .withEndAction { lowerIfIdle(v) }.start()
             }
         }
+    }
+
+    private fun lowerIfIdle(v: View) {
+        if (v.scaleX <= 1.001f) v.translationZ = 0f
+        val row = v.parent as? ViewGroup ?: return
+        for (i in 0 until row.childCount) if (row.getChildAt(i).scaleX > 1.001f) return
+        row.translationZ = 0f
     }
 
     private fun toggleShift() {
@@ -393,6 +437,7 @@ class NeonKeyboardService : InputMethodService() {
         sugViews.clear()
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
+        bar.clipChildren = false
         bar.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
         for (i in 0 until 3) {
             val tv = TextView(this)
@@ -409,7 +454,7 @@ class NeonKeyboardService : InputMethodService() {
             bar.addView(tv)
             if (i < 2) {
                 val d = View(this)
-                d.setBackgroundColor(Color.parseColor("#2A2A44"))
+                d.setBackgroundColor(Color.parseColor("#40FFFFFF"))
                 d.layoutParams = LinearLayout.LayoutParams(dp(1), dp(20)).apply { gravity = Gravity.CENTER_VERTICAL }
                 bar.addView(d)
             }
