@@ -1,5 +1,7 @@
 package com.example.neonkb
 
+import android.content.ClipboardManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -9,29 +11,49 @@ import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.text.InputType
-import android.text.TextUtils
 import android.view.View
 import android.view.ViewGroup
-import android.view.inputmethod.EditorInfo
 import android.view.animation.PathInterpolator
+import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
+import kotlin.math.abs
+
+// Словарь: words - слова по убыванию частоты, первые freqCount - частые
+private class WordDict(val words: List<String>, val freqCount: Int) {
+    val set = HashSet<String>(words)
+}
 
 class NeonKeyboardService : InputMethodService() {
 
     // ====== Настройки внешнего вида (меняй тут) ======
-    private val colorAccent = Color.parseColor("#EBDDFF")   // светло-лавандовый (особые клавиши)
-    private val colorAccent2 = Color.parseColor("#F8D7FF")  // светло-розовый (RU/EN)
-    private val colorText = Color.parseColor("#FFFFFF")
     private val keyHeightDp = 48
     private val cornerDp = 10
-    private val keyGapDp = 1        // расстояние между клавишами (0 = вплотную, 3 = как было)
+    private val keyGapDp = 1        // расстояние между клавишами (0 = вплотную, 3 = пошире)
+    private val popScale = 1.15f    // насколько клавиша увеличивается при нажатии
     // =================================================
+
+    // Цветовая тема (меняется кнопкой с палитрой на клавиатуре)
+    private var hue = 270f
+    private var sat = 0.78f
+    private val colorText = Color.WHITE
+    private val colorAccent: Int get() = hsv(hue, sat * 0.2f, 1f)
+    private val colorAccent2: Int get() = hsv(hue + 40f, sat * 0.2f, 1f)
+
+    private val presets = listOf(
+        Triple("Фиолет", 270f, 0.78f), Triple("Синий", 215f, 0.80f),
+        Triple("Бирюза", 185f, 0.80f), Triple("Зелёный", 140f, 0.70f),
+        Triple("Оранж", 25f, 0.85f), Triple("Красный", 355f, 0.80f),
+        Triple("Розовый", 320f, 0.70f), Triple("Графит", 270f, 0.08f)
+    )
 
     private val ru = listOf("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю")
     private val en = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
@@ -40,17 +62,25 @@ class NeonKeyboardService : InputMethodService() {
     private var isRu = true
     private var shift = false
     private var caps = false
+    private var showPalette = false
+    private var showClip = false
+    private val clips = ArrayList<String>()
+    private val cpref by lazy { getSharedPreferences("clips", MODE_PRIVATE) }
     private lateinit var root: LinearLayout
     private val handler = Handler(Looper.getMainLooper())
 
     // ====== Подсказки слов ======
     private val sugViews = ArrayList<TextView>()
     private val learned = HashMap<String, Int>()
+    private val bigrams = HashMap<String, Int>()
     private var noSuggest = false
     private var noCorrect = false
     private var lastFix: Triple<String, String, String>? = null
     private val prefs by lazy { getSharedPreferences("words", MODE_PRIVATE) }
+    private val bprefs by lazy { getSharedPreferences("bigrams", MODE_PRIVATE) }
+    private val spref by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
 
+    // Запасной небольшой словарь (используется, если файлы словарей не найдены)
     private val ruWords = ("привет пока спасибо пожалуйста здравствуйте здорово дела делаешь делать сделать " +
         "сегодня завтра вчера сейчас потом сразу всегда никогда иногда очень можно нужно надо хорошо плохо " +
         "ладно давай конечно наверное возможно почему потому чтобы если только тоже также еще уже даже снова " +
@@ -63,7 +93,7 @@ class NeonKeyboardService : InputMethodService() {
         "ждать подожди скоро быстро медленно долго рано поздно большой маленький новый старый красивый " +
         "интересный важный готов занят свободен телефон сообщение компьютер интернет игра музыка фильм магазин " +
         "школа университет встреча договорились получилось отлично прекрасно круто молодец извини извините " +
-        "клавиатура приложение настройки смайлики картинка фотография видео").split(Regex("\\s+"))
+        "клавиатура приложение настройки картинка фотография видео").split(Regex("\\s+"))
 
     private val enWords = ("the be to of and in that have it for not on with he as you do at this but his by from " +
         "they we say her she or an will my one all would there their what so up out if about who get which go me " +
@@ -74,25 +104,79 @@ class NeonKeyboardService : InputMethodService() {
         "right little very much many every again another between both through during without message phone call " +
         "love home friend friends family keyboard problem question answer world money").split(Regex("\\s+"))
 
+    private fun loadDict(asset: String, builtin: List<String>, allFreq: Boolean): WordDict {
+        val list = ArrayList<String>(builtin)
+        val seen = HashSet<String>(builtin)
+        try {
+            assets.open(asset).bufferedReader().useLines { lines ->
+                lines.forEach { line ->
+                    val w = line.trim()
+                    if (w.isNotEmpty() && seen.add(w)) list.add(w)
+                }
+            }
+        } catch (e: Exception) {
+            // файла словаря нет - работаем на запасном
+        }
+        return WordDict(list, if (allFreq) list.size else builtin.size)
+    }
+
+    private val ruDict by lazy { loadDict("words_ru.txt", ruWords, true) }
+    private val enDict by lazy { loadDict("words_en.txt", enWords, false) }
+    private val curDict: WordDict get() = if (isRu) ruDict else enDict
+
+    override fun onCreate() {
+        super.onCreate()
+        loadClips()
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cm.addPrimaryClipChangedListener { readClip() }
+        } catch (e: Exception) {
+            // без слушателя буфер всё равно читается при открытии клавиатуры
+        }
+    }
+
     override fun onCreateInputView(): View {
+        hue = spref.getFloat("hue", 270f)
+        sat = spref.getFloat("sat", 0.78f)
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rootBackground()
             clipChildren = false
             clipToPadding = false
             setPadding(dp(3), dp(4), dp(3), dp(6))
         }
         learned.clear()
         prefs.all.forEach { (k, v) -> if (v is Int) learned[k] = v }
+        bigrams.clear()
+        bprefs.all.forEach { (k, v) -> if (v is Int) bigrams[k] = v }
         rebuild()
         return root
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    private fun hsv(h: Float, s: Float, v: Float, a: Int = 255): Int =
+        Color.HSVToColor(a, floatArrayOf(((h % 360f) + 360f) % 360f, s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)))
+
+    private fun white(a: Int) = Color.argb(a, 255, 255, 255)
+
+    private fun saveTheme() {
+        spref.edit().putFloat("hue", hue).putFloat("sat", sat).apply()
+    }
+
     private fun rebuild() {
         root.removeAllViews()
         letterKeys.clear()
+        root.background = rootBackground()
+        if (showClip) {
+            sugViews.clear()
+            buildClipboard()
+            return
+        }
+        if (showPalette) {
+            sugViews.clear()
+            buildPalette()
+            return
+        }
         root.addView(suggestionBar())
         val letters = if (isRu) ru else en
 
@@ -134,47 +218,148 @@ class NeonKeyboardService : InputMethodService() {
         ).apply { setMargins(0, dp(keyGapDp), 0, dp(keyGapDp)) }
     }
 
-    // Фиолетовый фон со светящимися пятнами, чтобы стекло было видно
+    // ====== Палитра: выбор цвета клавиатуры ======
+    private fun buildPalette() {
+        root.addView(TextView(this).apply {
+            text = "Цвет клавиатуры"
+            gravity = Gravity.CENTER
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(colorText)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
+        })
+        // Предпросмотр клавиш
+        root.addView(row().apply {
+            addView(baseKey("А", 1f, false, false))
+            addView(baseKey("Б", 1f, false, false))
+            addView(baseKey("В", 1f, false, false))
+            addView(baseKey("⇧", 1.2f, true, false))
+            addView(baseKey("RU", 1.2f, true, true))
+            addView(baseKey("⏎", 1.2f, true, false))
+        })
+        // Готовые цвета
+        root.addView(row().apply { presets.take(4).forEach { addView(chip(it.first, it.second, it.third)) } })
+        root.addView(row().apply { presets.drop(4).forEach { addView(chip(it.first, it.second, it.third)) } })
+        // Ползунок оттенка
+        root.addView(row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            val label = TextView(context).apply {
+                text = "Оттенок"
+                textSize = 14f
+                setTextColor(colorText)
+                setPadding(dp(10), 0, dp(6), 0)
+            }
+            addView(label)
+            val bar = SeekBar(context).apply {
+                max = 360
+                progress = hue.toInt()
+                thumbTintList = ColorStateList.valueOf(Color.WHITE)
+                progressTintList = ColorStateList.valueOf(Color.WHITE)
+                progressBackgroundTintList = ColorStateList.valueOf(white(0x66))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        hue = p.toFloat()
+                        if (sat < 0.3f) sat = 0.78f
+                        saveTheme()
+                        root.background = rootBackground()
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) {
+                        handler.post { if (showPalette) rebuild() }
+                    }
+                })
+            }
+            addView(bar)
+        })
+        // Кнопки
+        root.addView(row().apply {
+            addView(actionKey("Сбросить", 1f, false) {
+                hue = 270f; sat = 0.78f; saveTheme(); rebuild()
+            })
+            addView(actionKey("Готово", 1f, true) {
+                showPalette = false; rebuild()
+            })
+        })
+    }
+
+    private fun chip(name: String, h: Float, s: Float): TextView {
+        val selected = abs(h - hue) < 1f && abs(s - sat) < 0.01f
+        val dark = s < 0.3f
+        val tv = TextView(this)
+        tv.text = name
+        tv.gravity = Gravity.CENTER
+        tv.textSize = 14f
+        tv.typeface = Typeface.DEFAULT_BOLD
+        tv.setTextColor(Color.WHITE)
+        tv.isClickable = true
+        tv.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(hsv(h, s, if (dark) 0.45f else 0.85f), hsv(h, s + 0.1f, if (dark) 0.15f else 0.40f))
+        ).apply {
+            cornerRadius = dp(cornerDp).toFloat()
+            setStroke(dp(if (selected) 3 else 1), if (selected) Color.WHITE else white(0x99))
+        }
+        tv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            .apply { setMargins(dp(3), 0, dp(3), 0) }
+        tv.setOnTouchListener { v, e -> animatePress(v, e.action); false }
+        tv.setOnClickListener {
+            hue = h; sat = s; saveTheme(); rebuild()
+        }
+        return tv
+    }
+
+    // Фон с цветным свечением, чтобы стекло было видно
     private fun rootBackground(): Drawable {
+        val dark = sat < 0.3f
         val base = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.parseColor("#6D28D9"), Color.parseColor("#4C1D95"), Color.parseColor("#2E1065"))
+            intArrayOf(
+                hsv(hue, sat, if (dark) 0.42f else 0.82f),
+                hsv(hue, sat + 0.05f, if (dark) 0.26f else 0.56f),
+                hsv(hue, sat + 0.10f, if (dark) 0.14f else 0.33f)
+            )
         )
-        fun glow(cx: Float, cy: Float, rgb: String) = GradientDrawable().apply {
+        fun glow(cx: Float, cy: Float, color: Int) = GradientDrawable().apply {
             gradientType = GradientDrawable.RADIAL_GRADIENT
             gradientRadius = dp(260).toFloat()
             setGradientCenter(cx, cy)
-            colors = intArrayOf(Color.parseColor("#99$rgb"), Color.parseColor("#00$rgb"))
+            colors = intArrayOf(color, color and 0x00FFFFFF)
         }
-        return LayerDrawable(arrayOf(base, glow(0.12f, 0.2f, "C084FC"), glow(0.92f, 0.9f, "F0ABFC")))
+        return LayerDrawable(
+            arrayOf(
+                base,
+                glow(0.12f, 0.2f, hsv(hue - 20f, sat * 0.6f, 1f, 0x99)),
+                glow(0.92f, 0.9f, hsv(hue + 40f, sat * 0.6f, 1f, 0x80))
+            )
+        )
     }
 
     // Клавиша в стиле liquid glass: полупрозрачная заливка, блик сверху, светлая рамка
     private fun bg(accent: Boolean, accent2: Boolean): StateListDrawable {
         val r = dp(cornerDp).toFloat()
-        fun glass(top: String, bottom: String, stroke: String): Drawable {
+        fun glass(top: Int, bottom: Int, stroke: Int): Drawable {
             val base = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor(top), Color.parseColor(bottom))
+                GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(top, bottom)
             ).apply {
                 cornerRadius = r
-                setStroke(dp(1), Color.parseColor(stroke))
+                setStroke(dp(1), stroke)
             }
             val gloss = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#59FFFFFF"), Color.parseColor("#00FFFFFF"))
+                GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(white(0x59), white(0x00))
             ).apply { cornerRadius = r - dp(2) }
             return LayerDrawable(arrayOf(base, gloss)).apply {
                 setLayerInset(1, dp(2), dp(2), dp(2), dp(keyHeightDp) / 2)
             }
         }
         val normal = when {
-            accent2 -> glass("#66F5D0FE", "#33E879F9", "#99FAE8FF")
-            accent -> glass("#66DDD6FE", "#33A78BFA", "#99EDE9FE")
-            else -> glass("#47FFFFFF", "#1AFFFFFF", "#66FFFFFF")
+            accent2 -> glass(hsv(hue + 40f, sat * 0.35f, 1f, 0x66), hsv(hue + 40f, sat * 0.6f, 1f, 0x33), hsv(hue + 40f, sat * 0.2f, 1f, 0x99))
+            accent -> glass(hsv(hue, sat * 0.35f, 1f, 0x66), hsv(hue, sat * 0.6f, 1f, 0x33), hsv(hue, sat * 0.2f, 1f, 0x99))
+            else -> glass(white(0x47), white(0x1A), white(0x66))
         }
         return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), glass("#8CFFFFFF", "#4DFFFFFF", "#E6FFFFFF"))
+            addState(intArrayOf(android.R.attr.state_pressed), glass(white(0x8C), white(0x4D), white(0xE6)))
             addState(intArrayOf(), normal)
         }
     }
@@ -252,7 +437,8 @@ class NeonKeyboardService : InputMethodService() {
                 total += w
             }
         }
-        (if (isRu) ruWords else enWords).forEach { add(it, 1f) }
+        val d = curDict
+        for ((i, word) in d.words.withIndex()) add(word, if (i < d.freqCount) 1f else 0.25f)
         learned.forEach { (w, n) -> add(w, minOf(n, 5).toFloat()) }
         if (total == 0f) return emptyMap()
         return counts.mapValues { it.value / total }
@@ -261,7 +447,7 @@ class NeonKeyboardService : InputMethodService() {
     // Выбирает клавишу с учётом места касания и вероятности буквы
     private fun pickLetter(rawX: Float, rawY: Float): Pair<TextView, String>? {
         if (noSuggest || noCorrect || letterKeys.isEmpty()) return null
-        val probs = nextLetterProbs(currentWord().lowercase())
+        val probs = nextLetterProbs(context().first.lowercase())
         var best: Pair<TextView, String>? = null
         var bestScore = -1e9f
         val loc = IntArray(2)
@@ -312,10 +498,8 @@ class NeonKeyboardService : InputMethodService() {
         return v
     }
 
-    private val easeOut = PathInterpolator(0.2f, 0f, 0f, 1f)   // плавное замедление
+    private val easeOut = PathInterpolator(0.2f, 0f, 0f, 1f)
     private val easeSoft = PathInterpolator(0.25f, 0.8f, 0.25f, 1f)
-
-    private val popScale = 1.15f   // насколько клавиша увеличивается при нажатии
 
     private fun animatePress(v: View, action: Int) {
         when (action) {
@@ -362,7 +546,170 @@ class NeonKeyboardService : InputMethodService() {
         updateSuggestions()
     }
 
-    // ====== Автоисправление ======
+    // ====== Контекст: текущее слово и предыдущее слово ======
+    private fun prevWord(t: String, wordStart: Int): String {
+        var k = wordStart
+        if (k == 0 || !t[k - 1].isWhitespace()) return ""
+        while (k > 0 && t[k - 1].isWhitespace()) k--
+        var s = k
+        while (s > 0 && t[s - 1].isLetter()) s--
+        return t.substring(s, k).lowercase()
+    }
+
+    // (текущее слово, предыдущее слово)
+    private fun context(): Pair<String, String> {
+        val t = currentInputConnection?.getTextBeforeCursor(80, 0)?.toString() ?: return Pair("", "")
+        var i = t.length
+        while (i > 0 && t[i - 1].isLetter()) i--
+        return Pair(t.substring(i), prevWord(t, i))
+    }
+
+    // ====== Подсказки ======
+    private fun suggestionBar(): LinearLayout {
+        sugViews.clear()
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.clipChildren = false
+        bar.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
+        for (i in 0 until 3) {
+            val tv = TextView(this)
+            tv.gravity = Gravity.CENTER
+            tv.textSize = 17f
+            tv.setTextColor(colorAccent)
+            tv.maxLines = 1
+            tv.ellipsize = TextUtils.TruncateAt.END
+            tv.isClickable = true
+            tv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            tv.setOnTouchListener { v, e -> animatePress(v, e.action); false }
+            tv.setOnClickListener { pickSuggestion((it as TextView).text.toString()) }
+            sugViews.add(tv)
+            bar.addView(tv)
+            val d = View(this)
+            d.setBackgroundColor(white(0x40))
+            d.layoutParams = LinearLayout.LayoutParams(dp(1), dp(20)).apply { gravity = Gravity.CENTER_VERTICAL }
+            bar.addView(d)
+        }
+        bar.addView(barButton("📋") { showClip = true; rebuild() })
+        bar.addView(barButton("🎨") { showPalette = true; rebuild() })
+        return bar
+    }
+
+    private fun barButton(emoji: String, onClick: () -> Unit): TextView {
+        val b = TextView(this)
+        b.text = emoji
+        b.gravity = Gravity.CENTER
+        b.textSize = 19f
+        b.isClickable = true
+        b.layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.MATCH_PARENT)
+        b.setOnTouchListener { v, e -> animatePress(v, e.action); false }
+        b.setOnClickListener { onClick() }
+        return b
+    }
+
+    // ====== Буфер обмена ======
+    private fun saveClips() {
+        cpref.edit().putString("items", clips.joinToString("\u001F")).apply()
+    }
+
+    private fun loadClips() {
+        clips.clear()
+        val s = cpref.getString("items", "") ?: ""
+        if (s.isNotEmpty()) s.split("\u001F").filter { it.isNotEmpty() }.forEach { clips.add(it) }
+    }
+
+    // Запоминает то, что сейчас скопировано (пароли из менеджеров паролей с пометкой "sensitive" пропускаем)
+    private fun readClip() {
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            val c = cm.primaryClip ?: return
+            if (c.itemCount == 0) return
+            if (c.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true) return
+            val t = c.getItemAt(0).coerceToText(this)?.toString()?.trim() ?: return
+            if (t.isEmpty() || t.length > 2000) return
+            if (clips.firstOrNull() == t) return
+            clips.remove(t)
+            clips.add(0, t)
+            while (clips.size > 30) clips.removeAt(clips.size - 1)
+            saveClips()
+        } catch (e: Exception) {
+            // нет доступа к буферу - пропускаем
+        }
+    }
+
+    private fun clipItem(c: String): TextView {
+        val tv = TextView(this)
+        tv.text = c.replace('\n', ' ')
+        tv.textSize = 15f
+        tv.setTextColor(colorText)
+        tv.maxLines = 2
+        tv.ellipsize = TextUtils.TruncateAt.END
+        tv.gravity = Gravity.CENTER_VERTICAL
+        tv.minHeight = dp(keyHeightDp - 4)
+        tv.setPadding(dp(14), dp(8), dp(14), dp(8))
+        tv.background = bg(false, false)
+        tv.isClickable = true
+        tv.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(dp(2), dp(keyGapDp + 1), dp(2), dp(keyGapDp + 1)) }
+        tv.setOnClickListener {
+            currentInputConnection?.commitText(c, 1)
+            showClip = false
+            rebuild()
+        }
+        tv.setOnLongClickListener {
+            clips.remove(c)
+            saveClips()
+            rebuild()
+            true
+        }
+        return tv
+    }
+
+    private fun buildClipboard() {
+        root.addView(TextView(this).apply {
+            text = "Буфер обмена: нажми, чтобы вставить, удерживай, чтобы удалить"
+            gravity = Gravity.CENTER
+            textSize = 13f
+            maxLines = 2
+            setTextColor(colorText)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
+        })
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
+        if (clips.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Пока пусто. Скопируй текст, и он появится здесь."
+                gravity = Gravity.CENTER
+                textSize = 15f
+                setTextColor(colorAccent)
+                setPadding(dp(12), dp(36), dp(12), dp(36))
+            })
+        }
+        for (c in clips.toList()) list.addView(clipItem(c))
+        val scroll = ScrollView(this)
+        scroll.isVerticalScrollBarEnabled = false
+        scroll.addView(list)
+        scroll.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp((keyHeightDp + 2 * keyGapDp) * 4)
+        )
+        root.addView(scroll)
+        root.addView(row().apply {
+            addView(actionKey("Очистить", 1f, false) { clips.clear(); saveClips(); rebuild() })
+            addView(actionKey("Назад", 1f, true) { showClip = false; rebuild() })
+        })
+    }
+
+    private fun updateSuggestions() {
+        if (sugViews.isEmpty()) return
+        val list: List<String> = if (noSuggest) {
+            emptyList()
+        } else {
+            val (w, prev) = context()
+            if (w.isNotEmpty()) suggest(w) else nextWords(prev)
+        }
+        sugViews.forEachIndexed { i, tv -> tv.text = list.getOrNull(i) ?: "" }
+    }
+
     private fun matchCase(w: String, s: String): String {
         val allUpper = w.length > 1 && w.all { it.isUpperCase() }
         return when {
@@ -372,18 +719,92 @@ class NeonKeyboardService : InputMethodService() {
         }
     }
 
+    // Слова, которые продолжают начатое слово
+    private fun suggest(w: String): List<String> {
+        val p = w.lowercase()
+        val d = if (p[0] in 'а'..'я' || p[0] == 'ё') ruDict else enDict
+        val res = LinkedHashSet<String>()
+        learned.entries
+            .filter { it.value >= 2 && it.key.length > p.length && it.key.startsWith(p) }
+            .sortedByDescending { it.value }
+            .forEach { res.add(it.key) }
+        if (res.size < 3) {
+            for (x in d.words) {
+                if (x.length > p.length && x.startsWith(p)) {
+                    res.add(x)
+                    if (res.size >= 3) break
+                }
+            }
+        }
+        return res.take(3).map { matchCase(w, it) }
+    }
+
+    // Слова, которые часто идут после предыдущего слова (когда новое слово ещё не начато)
+    private fun nextWords(prev: String): List<String> {
+        val res = LinkedHashSet<String>()
+        if (prev.isNotEmpty()) {
+            val pre = "$prev "
+            bigrams.entries
+                .filter { it.key.startsWith(pre) }
+                .sortedByDescending { it.value }
+                .take(3)
+                .forEach { res.add(it.key.substring(pre.length)) }
+        } else {
+            val starters = if (isRu) listOf("я", "привет", "как") else listOf("I", "hello", "how")
+            starters.forEach { res.add(it) }
+        }
+        return res.take(3).toList()
+    }
+
+    private fun pickSuggestion(s: String) {
+        if (s.isEmpty()) return
+        lastFix = null
+        val ic = currentInputConnection ?: return
+        val (w, prev) = context()
+        ic.deleteSurroundingText(w.length, 0)
+        ic.commitText("$s ", 1)
+        learn(s.lowercase())
+        learnPair(prev, s.lowercase())
+        updateSuggestions()
+    }
+
+    private fun learn(word: String) {
+        if (noSuggest || word.length < 2) return
+        val n = (learned[word] ?: 0) + 1
+        learned[word] = n
+        prefs.edit().putInt(word, n).apply()
+    }
+
+    private fun learnPair(prev: String, word: String) {
+        if (noSuggest || prev.isEmpty() || word.length < 2) return
+        val key = "$prev $word"
+        val n = (bigrams[key] ?: 0) + 1
+        bigrams[key] = n
+        bprefs.edit().putInt(key, n).apply()
+    }
+
+    private fun learnLastWord() {
+        if (noSuggest) return
+        val (w, prev) = context()
+        if (w.length >= 2) {
+            learn(w.lowercase())
+            learnPair(prev, w.lowercase())
+        }
+    }
+
+    // ====== Автоисправление ======
     // true, если w - опечатка слова d (одна замена, перестановка, лишняя или пропущенная буква).
-    // Окончания (последние 2 буквы) не трогаем, чтобы не портить формы слов.
-    private fun isTypoOf(w: String, d: String): Boolean {
+    // guard: не трогать последние 2 буквы (для русского, чтобы не портить окончания).
+    private fun isTypoOf(w: String, d: String, guard: Boolean): Boolean {
         val n = w.length
         val m = d.length
-        if (n < 4 || kotlin.math.abs(n - m) > 1) return false
+        if (n < 4 || w == d || kotlin.math.abs(n - m) > 1) return false
         var i = 0
         while (i < n && i < m && w[i] == d[i]) i++
-        if (i >= n - 2 && i >= m - 2) return false
+        if (guard && i >= n - 2 && i >= m - 2) return false
         return when {
             n == m -> w.substring(i + 1) == d.substring(i + 1) ||
-                    (w[i] == d[i + 1] && w[i + 1] == d[i] && w.substring(i + 2) == d.substring(i + 2))
+                    (i + 1 < n && w[i] == d[i + 1] && w[i + 1] == d[i] && w.substring(i + 2) == d.substring(i + 2))
             n == m + 1 -> w.substring(i + 1) == d.substring(i)
             else -> w.substring(i) == d.substring(i + 1)
         }
@@ -392,26 +813,49 @@ class NeonKeyboardService : InputMethodService() {
     private fun tryAutoCorrect(): Pair<String, String>? {
         if (noSuggest || noCorrect) return null
         val ic = currentInputConnection ?: return null
-        val before = ic.getTextBeforeCursor(41, 0)?.toString() ?: return null
-        var i = before.length
-        while (i > 0 && before[i - 1].isLetter()) i--
-        val w = before.substring(i)
+        val t = ic.getTextBeforeCursor(41, 0)?.toString() ?: return null
+        var i = t.length
+        while (i > 0 && t[i - 1].isLetter()) i--
+        val w = t.substring(i)
         if (w.length < 4 || w.length >= 40) return null
-        if (i > 0 && !before[i - 1].isWhitespace() && before[i - 1] !in "([\"«'—") return null
+        if (i > 0 && !t[i - 1].isWhitespace() && t[i - 1] !in "([\"«'—") return null
+        // Имена с заглавной (не в начале предложения) не трогаем
+        if (w[0].isUpperCase() && !w.all { it.isUpperCase() }) {
+            var j = i
+            while (j > 0 && t[j - 1].isWhitespace()) j--
+            val atStart = j == 0 || t[j - 1] in ".!?…" || t.substring(j, i).contains('\n')
+            if (!atStart) return null
+        }
         val p = w.lowercase()
-        val ru = p.all { it in 'а'..'я' || it == 'ё' }
-        val en = p.all { it in 'a'..'z' }
-        if (!ru && !en) return null
-        val dict = if (ru) ruWords else enWords
-        if (p in dict || learned.containsKey(p)) return null
-        val matches = LinkedHashSet<String>()
-        learned.entries.filter { it.value >= 2 && isTypoOf(p, it.key) }.forEach { matches.add(it.key) }
-        dict.forEach { if (isTypoOf(p, it)) matches.add(it) }
-        if (matches.size != 1) return null
-        val fixed = matchCase(w, matches.first())
+        val ruWord = p.all { it in 'а'..'я' || it == 'ё' }
+        val enWord = p.all { it in 'a'..'z' }
+        if (!ruWord && !enWord) return null
+        val d = if (ruWord) ruDict else enDict
+        if (p in d.set || learned.containsKey(p)) return null
+
+        val fromLearned = learned.entries
+            .filter { it.value >= 2 && isTypoOf(p, it.key, ruWord) }
+            .sortedByDescending { it.value }
+            .map { it.key }
+        val freqM = ArrayList<String>()
+        val restM = ArrayList<String>()
+        for ((idx, x) in d.words.withIndex()) {
+            if (isTypoOf(p, x, ruWord)) {
+                if (idx < d.freqCount) freqM.add(x) else restM.add(x)
+            }
+        }
+        val pick: String = when {
+            fromLearned.isNotEmpty() -> fromLearned.first()
+            freqM.size == 1 -> freqM.first()
+            freqM.isEmpty() && restM.size == 1 -> restM.first()
+            else -> return null
+        }
+        val (_, prev) = context()
+        val fixed = matchCase(w, pick)
         ic.deleteSurroundingText(w.length, 0)
         ic.commitText(fixed, 1)
-        learn(matches.first())
+        learn(pick)
+        learnPair(prev, pick)
         return Pair(w, fixed)
     }
 
@@ -432,95 +876,6 @@ class NeonKeyboardService : InputMethodService() {
         return true
     }
 
-    // ====== Подсказки: логика ======
-    private fun suggestionBar(): LinearLayout {
-        sugViews.clear()
-        val bar = LinearLayout(this)
-        bar.orientation = LinearLayout.HORIZONTAL
-        bar.clipChildren = false
-        bar.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
-        for (i in 0 until 3) {
-            val tv = TextView(this)
-            tv.gravity = Gravity.CENTER
-            tv.textSize = 17f
-            tv.setTextColor(colorAccent)
-            tv.maxLines = 1
-            tv.ellipsize = TextUtils.TruncateAt.END
-            tv.isClickable = true
-            tv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-            tv.setOnTouchListener { v, e -> animatePress(v, e.action); false }
-            tv.setOnClickListener { pickSuggestion((it as TextView).text.toString()) }
-            sugViews.add(tv)
-            bar.addView(tv)
-            if (i < 2) {
-                val d = View(this)
-                d.setBackgroundColor(Color.parseColor("#40FFFFFF"))
-                d.layoutParams = LinearLayout.LayoutParams(dp(1), dp(20)).apply { gravity = Gravity.CENTER_VERTICAL }
-                bar.addView(d)
-            }
-        }
-        return bar
-    }
-
-    private fun currentWord(): String {
-        val before = currentInputConnection?.getTextBeforeCursor(40, 0)?.toString() ?: return ""
-        var i = before.length
-        while (i > 0 && before[i - 1].isLetter()) i--
-        return before.substring(i)
-    }
-
-    private fun updateSuggestions() {
-        if (sugViews.isEmpty()) return
-        val w = if (noSuggest) "" else currentWord()
-        val list = if (w.isNotEmpty()) suggest(w) else emptyList()
-        sugViews.forEachIndexed { i, tv -> tv.text = list.getOrNull(i) ?: "" }
-    }
-
-    private fun suggest(w: String): List<String> {
-        val p = w.lowercase()
-        val res = LinkedHashSet<String>()
-        learned.entries
-            .filter { it.value >= 2 && it.key.startsWith(p) && it.key != p }
-            .sortedByDescending { it.value }
-            .forEach { res.add(it.key) }
-        val ruLetter = p[0] in 'а'..'я' || p[0] == 'ё'
-        (if (ruLetter) ruWords else enWords)
-            .filter { it.startsWith(p) && it != p }
-            .forEach { res.add(it) }
-        val allUpper = w.length > 1 && w.all { it.isUpperCase() }
-        val upperFirst = w[0].isUpperCase()
-        return res.take(3).map {
-            when {
-                allUpper -> it.uppercase()
-                upperFirst -> it.replaceFirstChar { c -> c.uppercase() }
-                else -> it
-            }
-        }
-    }
-
-    private fun pickSuggestion(s: String) {
-        if (s.isEmpty()) return
-        lastFix = null
-        val ic = currentInputConnection ?: return
-        val w = currentWord()
-        ic.deleteSurroundingText(w.length, 0)
-        ic.commitText("$s ", 1)
-        learn(s.lowercase())
-        updateSuggestions()
-    }
-
-    private fun learn(word: String) {
-        if (noSuggest || word.length < 2) return
-        val n = (learned[word] ?: 0) + 1
-        learned[word] = n
-        prefs.edit().putInt(word, n).apply()
-    }
-
-    private fun learnLastWord() {
-        val w = currentWord()
-        if (w.isNotEmpty()) learn(w.lowercase())
-    }
-
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         val t = info?.inputType ?: 0
@@ -537,7 +892,10 @@ class NeonKeyboardService : InputMethodService() {
                 v == InputType.TYPE_TEXT_VARIATION_URI ||
                 (t and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
         lastFix = null
-        if (::root.isInitialized) updateSuggestions()
+        readClip()
+        if (::root.isInitialized) {
+            if (showPalette || showClip) { showPalette = false; showClip = false; rebuild() } else updateSuggestions()
+        }
     }
 
     override fun onUpdateSelection(
