@@ -7,12 +7,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Arrange files
         run: |
-          mkdir -p app/src/main/java/com/example/neonkb app/src/main/res/xml app/src/main/res/values
+          mkdir -p app/src/main/java/com/example/neonkb app/src/main/res/xml app/src/main/res/values app/src/main/assets
           cp app-build.gradle.kts app/build.gradle.kts
           cp AndroidManifest.xml app/src/main/
           cp NeonKeyboardService.kt app/src/main/java/com/example/neonkb/
           cp method.xml app/src/main/res/xml/
           cp strings.xml app/src/main/res/values/
+          cp words_ru.txt words_en.txt app/src/main/assets/ || true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
