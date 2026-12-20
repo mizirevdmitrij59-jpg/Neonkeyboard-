@@ -58,6 +58,9 @@ class NeonKeyboardService : InputMethodService() {
     private val ru = listOf("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю")
     private val en = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
     private val digits = "1234567890"
+    private val sym1 = listOf("+-×÷=/%^()", "@#\$&*!?:;\"", "'_<>[]{}")
+    private val sym2 = listOf("~|\\`€£¥₽°±", "©®™§¶•…√∞≈", "≠≤≥π☺♥№")
+    private var symPage = 0   // 0 = буквы, 1 и 2 = символы
 
     private var isRu = true
     private var shift = false
@@ -178,17 +181,28 @@ class NeonKeyboardService : InputMethodService() {
             return
         }
         root.addView(suggestionBar())
-        val letters = if (isRu) ru else en
+        val isLetters = symPage == 0
+        val letters = when (symPage) { 1 -> sym1; 2 -> sym2; else -> if (isRu) ru else en }
 
         // Ряд цифр
         root.addView(row().apply { digits.forEach { addView(charKey(it.toString(), 1f)) } })
 
-        // Ряды букв
-        root.addView(row().apply { letters[0].forEach { addView(charKey(it.toString(), 1f, letter = true)) } })
-        root.addView(row().apply { letters[1].forEach { addView(charKey(it.toString(), 1f, letter = true)) } })
+        // Ряды букв или символов
         root.addView(row().apply {
-            addView(actionKey(if (caps) "⇪" else "⇧", 1.5f, shift || caps) { toggleShift() })
-            letters[2].forEach { addView(charKey(it.toString(), 1f, letter = true)) }
+            letters[0].forEach { addView(charKey(it.toString(), 1f, raw = !isLetters, letter = isLetters)) }
+        })
+        root.addView(row().apply {
+            letters[1].forEach { addView(charKey(it.toString(), 1f, raw = !isLetters, letter = isLetters)) }
+        })
+        root.addView(row().apply {
+            if (isLetters) {
+                addView(actionKey(if (caps) "⇪" else "⇧", 1.5f, shift || caps) { toggleShift() })
+            } else {
+                addView(actionKey(if (symPage == 1) "2/2" else "1/2", 1.5f, true) {
+                    symPage = if (symPage == 1) 2 else 1; rebuild()
+                })
+            }
+            letters[2].forEach { addView(charKey(it.toString(), 1f, raw = !isLetters, letter = isLetters)) }
             addView(actionKey("⌫", 1.5f, false, repeat = true) {
                 if (!undoAutoCorrect()) currentInputConnection?.deleteSurroundingText(1, 0)
                 updateSuggestions()
@@ -197,13 +211,16 @@ class NeonKeyboardService : InputMethodService() {
 
         // Нижний ряд
         root.addView(row().apply {
-            addView(actionKey(if (isRu) "RU" else "EN", 1.3f, true, accent2 = true) {
+            addView(actionKey(if (isLetters) "?123" else (if (isRu) "АБВ" else "ABC"), 1.3f, true) {
+                symPage = if (symPage == 0) 1 else 0; rebuild()
+            })
+            addView(actionKey(if (isRu) "RU" else "EN", 1.1f, true, accent2 = true) {
                 isRu = !isRu; rebuild()
             })
             addView(charKey(",", 1f, raw = true))
-            addView(actionKey("", 4f, false) { commit(" ") }.also { it.text = if (isRu) "Русский" else "English"; it.alpha = 0.7f })
+            addView(actionKey("", 3.2f, false) { commit(" ") }.also { it.text = if (isRu) "Русский" else "English"; it.alpha = 0.7f })
             addView(charKey(".", 1f, raw = true))
-            addView(actionKey("⏎", 1.5f, true) {
+            addView(actionKey("⏎", 1.4f, true) {
                 lastFix = null; learnLastWord(); sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER); updateSuggestions()
             })
         })
@@ -538,7 +555,7 @@ class NeonKeyboardService : InputMethodService() {
 
     private fun commit(s: String) {
         lastFix = null
-        val boundary = s == " " || s == "." || s == ","
+        val boundary = s.length == 1 && s[0] in " .,!?;:)"
         val fix = if (boundary) tryAutoCorrect() else null
         if (boundary && fix == null) learnLastWord()
         currentInputConnection?.commitText(s, 1)
@@ -719,21 +736,50 @@ class NeonKeyboardService : InputMethodService() {
         }
     }
 
-    // Слова, которые продолжают начатое слово
+    // Подсказки: исправление опечатки, продолжение слова, продолжение с опечаткой
     private fun suggest(w: String): List<String> {
         val p = w.lowercase()
         val d = if (p[0] in 'а'..'я' || p[0] == 'ё') ruDict else enDict
         val res = LinkedHashSet<String>()
+
+        // 1. Если такого слова нет, предлагаем исправления (одна опечатка)
+        val known = p in d.set || learned.containsKey(p)
+        if (!known && p.length >= 4) {
+            var found = 0
+            learned.entries
+                .filter { it.value >= 2 && isTypoOf(p, it.key, false) }
+                .sortedByDescending { it.value }
+                .forEach { if (found < 2) { res.add(it.key); found++ } }
+            for (x in d.words) {
+                if (found >= 2) break
+                if (kotlin.math.abs(x.length - p.length) <= 1 && isTypoOf(p, x, false) && res.add(x)) found++
+            }
+        }
+
+        // 2. Слова, которые начинаются с введённого
         learned.entries
             .filter { it.value >= 2 && it.key.length > p.length && it.key.startsWith(p) }
             .sortedByDescending { it.value }
-            .forEach { res.add(it.key) }
+            .forEach { if (res.size < 3) res.add(it.key) }
         if (res.size < 3) {
             for (x in d.words) {
                 if (x.length > p.length && x.startsWith(p)) {
                     res.add(x)
                     if (res.size >= 3) break
                 }
+            }
+        }
+
+        // 3. Слова, которые начинаются почти так же (опечатка внутри начатого слова)
+        if (res.size < 3 && p.length >= 4) {
+            for (x in d.words) {
+                if (x.length < p.length - 1 || x.length > p.length + 6) continue
+                if (x[0] != p[0] && x[1] != p[1]) continue
+                var ok = false
+                for (len in (p.length - 1)..(p.length + 1)) {
+                    if (len <= x.length && isTypoOf(p, x.substring(0, len), false)) { ok = true; break }
+                }
+                if (ok && res.add(x) && res.size >= 3) break
             }
         }
         return res.take(3).map { matchCase(w, it) }
@@ -894,7 +940,9 @@ class NeonKeyboardService : InputMethodService() {
         lastFix = null
         readClip()
         if (::root.isInitialized) {
-            if (showPalette || showClip) { showPalette = false; showClip = false; rebuild() } else updateSuggestions()
+            if (showPalette || showClip || symPage != 0) {
+                showPalette = false; showClip = false; symPage = 0; rebuild()
+            } else updateSuggestions()
         }
     }
 
