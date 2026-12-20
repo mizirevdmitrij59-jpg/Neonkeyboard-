@@ -67,6 +67,26 @@ class NeonKeyboardService : InputMethodService() {
     private var caps = false
     private var showPalette = false
     private var showClip = false
+    private var showEmoji = false
+    private var emojiCat = 1
+    private val recentEmoji = ArrayList<String>()
+    private val epref by lazy { getSharedPreferences("emoji", MODE_PRIVATE) }
+    private val emojiTabs = listOf("🕘", "😀", "👍", "❤️", "🐶", "🍕", "⚽")
+    private val emojiCats: List<List<String>> = listOf(
+        ("😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😙 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 🤥 " +
+            "😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 🤯 🤠 🥳 😎 🤓 🧐 😕 😟 🙁 😮 😯 😲 😳 🥺 😦 😧 😨 😰 😥 😢 😭 😱 " +
+            "😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 💩 🤡 👻 👽 🤖").split(" "),
+        ("👍 👎 👌 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ ✋ 🤚 🖐 🖖 👋 🤝 🙏 ✍️ 💪 👏 🙌 👐 🤲 🤜 🤛 ✊ 👊 👀 👅 👄 💋 🧠 🦴 👂 👃 " +
+            "👶 👦 👧 👨 👩 👴 👵 🙋 🙆 🙅 🤷 🤦 💃 🕺 🏃 🚶").split(" "),
+        ("❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 ✨ ⭐ 🌟 💫 ⚡ 🔥 💥 💢 💯 ✅ ❌ ❓ ❗ ⚠️ 🚫 ♻️ ➕ ➖ ➗ ✖️ 💲 " +
+            "▶️ ⏸ ⏩ 🔔 🔕 🎵 🎶 💤 💭 💬 🗯 ♠️ ♥️ ♦️ ♣️").split(" "),
+        ("🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐔 🐧 🐦 🐤 🦆 🦅 🦉 🦇 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐜 🐢 🐍 " +
+            "🐙 🦑 🦀 🐠 🐟 🐬 🐳 🐋 🦈 🐊 🐘 🦒 🐑 🐐 🌸 🌹 🌻 🌼 🌷 🌲 🌳 🌴 🍀 🍁").split(" "),
+        ("🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🍒 🍑 🍍 🥝 🍅 🥑 🍆 🥕 🌽 🥔 🍞 🧀 🥚 🍳 🥞 🥓 🍗 🍔 🍟 🌭 🍕 🌮 🌯 🍝 🍜 🍣 🍤 " +
+            "🍦 🍰 🎂 🍫 🍬 🍭 🍩 🍪 ☕ 🍵 🍺 🍻 🥂 🍷 🥃 🍸 🥤").split(" "),
+        ("⚽ 🏀 🏈 ⚾ 🎾 🏐 🏉 🎱 🏓 🥊 🎮 🎯 🎲 🎸 🎹 🎤 🎧 🎬 🚗 🚕 🚌 🚓 🚑 🚒 🚲 ✈️ 🚀 🚁 ⛵ 🚢 🏠 🏢 🏫 🏥 🏝 🏔 🌍 🌙 " +
+            "☀️ ⛅ ☁️ 🌧 ❄️ 🌈 🎉 🎊 🎁 🎈 🏆 🥇 📱 💻 ⌚ 📷 💡 🔑 💰 💳 📌 ✏️ 📚").split(" ")
+    )
     private val clips = ArrayList<String>()
     private val cpref by lazy { getSharedPreferences("clips", MODE_PRIVATE) }
     private lateinit var root: LinearLayout
@@ -130,6 +150,8 @@ class NeonKeyboardService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         loadClips()
+        recentEmoji.clear()
+        (epref.getString("recent", "") ?: "").split(" ").filter { it.isNotEmpty() }.forEach { recentEmoji.add(it) }
         try {
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             cm.addPrimaryClipChangedListener { readClip() }
@@ -170,6 +192,11 @@ class NeonKeyboardService : InputMethodService() {
         root.removeAllViews()
         letterKeys.clear()
         root.background = rootBackground()
+        if (showEmoji) {
+            sugViews.clear()
+            buildEmoji()
+            return
+        }
         if (showClip) {
             sugViews.clear()
             buildClipboard()
@@ -204,21 +231,22 @@ class NeonKeyboardService : InputMethodService() {
             }
             letters[2].forEach { addView(charKey(it.toString(), 1f, raw = !isLetters, letter = isLetters)) }
             addView(actionKey("⌫", 1.5f, false, repeat = true) {
-                if (!undoAutoCorrect()) currentInputConnection?.deleteSurroundingText(1, 0)
+                if (!undoAutoCorrect()) sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
                 updateSuggestions()
             })
         })
 
         // Нижний ряд
         root.addView(row().apply {
-            addView(actionKey(if (isLetters) "?123" else (if (isRu) "АБВ" else "ABC"), 1.3f, true) {
+            addView(actionKey(if (isLetters) "?123" else (if (isRu) "АБВ" else "ABC"), 1.2f, true) {
                 symPage = if (symPage == 0) 1 else 0; rebuild()
             })
-            addView(actionKey(if (isRu) "RU" else "EN", 1.1f, true, accent2 = true) {
+            addView(actionKey("😀", 1f, false) { showEmoji = true; rebuild() })
+            addView(actionKey(if (isRu) "RU" else "EN", 1f, true, accent2 = true) {
                 isRu = !isRu; rebuild()
             })
             addView(charKey(",", 1f, raw = true))
-            addView(actionKey("", 3.2f, false) { commit(" ") }.also { it.text = if (isRu) "Русский" else "English"; it.alpha = 0.7f })
+            addView(actionKey("", 3f, false) { commit(" ") }.also { it.text = if (isRu) "Русский" else "English"; it.alpha = 0.7f })
             addView(charKey(".", 1f, raw = true))
             addView(actionKey("⏎", 1.4f, true) {
                 lastFix = null; learnLastWord(); sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER); updateSuggestions()
@@ -623,6 +651,97 @@ class NeonKeyboardService : InputMethodService() {
         return b
     }
 
+    // ====== Смайлы ======
+    private fun addRecent(e: String) {
+        recentEmoji.remove(e)
+        recentEmoji.add(0, e)
+        while (recentEmoji.size > 24) recentEmoji.removeAt(recentEmoji.size - 1)
+        epref.edit().putString("recent", recentEmoji.joinToString(" ")).apply()
+    }
+
+    private fun buildEmoji() {
+        // Вкладки категорий
+        val tabs = LinearLayout(this)
+        tabs.orientation = LinearLayout.HORIZONTAL
+        tabs.clipChildren = false
+        tabs.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
+        emojiTabs.forEachIndexed { i, label ->
+            val t = TextView(this)
+            t.text = label
+            t.gravity = Gravity.CENTER
+            t.textSize = 19f
+            t.isClickable = true
+            t.alpha = if (i == emojiCat) 1f else 0.55f
+            if (i == emojiCat) {
+                t.background = GradientDrawable().apply {
+                    cornerRadius = dp(cornerDp).toFloat()
+                    setColor(white(0x40))
+                }
+            }
+            t.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            t.setOnTouchListener { v, e -> animatePress(v, e.action); false }
+            t.setOnClickListener { emojiCat = i; rebuild() }
+            tabs.addView(t)
+        }
+        root.addView(tabs)
+
+        // Сетка смайлов
+        val items: List<String> = if (emojiCat == 0) recentEmoji.toList() else emojiCats[emojiCat - 1]
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
+        if (items.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Здесь будут смайлы, которые ты используешь чаще всего."
+                gravity = Gravity.CENTER
+                textSize = 15f
+                setTextColor(colorAccent)
+                setPadding(dp(12), dp(36), dp(12), dp(36))
+            })
+        }
+        for (chunk in items.chunked(8)) {
+            val r = LinearLayout(this)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46))
+            for (e in chunk) {
+                val tv = TextView(this)
+                tv.text = e
+                tv.gravity = Gravity.CENTER
+                tv.textSize = 26f
+                tv.isClickable = true
+                tv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                tv.setOnTouchListener { v, ev -> animatePress(v, ev.action); false }
+                tv.setOnClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    currentInputConnection?.commitText(e, 1)
+                    addRecent(e)
+                }
+                r.addView(tv)
+            }
+            for (k in chunk.size until 8) {
+                val sp = View(this)
+                sp.layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                r.addView(sp)
+            }
+            list.addView(r)
+        }
+        val scroll = ScrollView(this)
+        scroll.isVerticalScrollBarEnabled = false
+        scroll.clipChildren = false
+        scroll.addView(list)
+        scroll.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp((keyHeightDp + 2 * keyGapDp) * 4)
+        )
+        root.addView(scroll)
+
+        // Нижний ряд
+        root.addView(row().apply {
+            addView(actionKey(if (isRu) "АБВ" else "ABC", 1.5f, true) { showEmoji = false; rebuild() })
+            addView(actionKey("", 4f, false) { currentInputConnection?.commitText(" ", 1) }
+                .also { it.text = if (isRu) "Русский" else "English"; it.alpha = 0.7f })
+            addView(actionKey("⌫", 1.5f, false, repeat = true) { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) })
+        })
+    }
+
     // ====== Буфер обмена ======
     private fun saveClips() {
         cpref.edit().putString("items", clips.joinToString("\u001F")).apply()
@@ -940,8 +1059,8 @@ class NeonKeyboardService : InputMethodService() {
         lastFix = null
         readClip()
         if (::root.isInitialized) {
-            if (showPalette || showClip || symPage != 0) {
-                showPalette = false; showClip = false; symPage = 0; rebuild()
+            if (showPalette || showClip || showEmoji || symPage != 0) {
+                showPalette = false; showClip = false; showEmoji = false; symPage = 0; rebuild()
             } else updateSuggestions()
         }
     }
